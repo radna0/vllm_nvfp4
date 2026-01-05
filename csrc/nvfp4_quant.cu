@@ -3,13 +3,19 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cstdint>
 #include <cmath>
 #include <algorithm>
 #include <type_traits>
 #include <vector>
-
 namespace vllm_nvfp4 {
+
+// Helper to convert float to FP8 E4M3 bits
+__device__ __forceinline__ uint8_t float_to_fp8_e4m3(float v) {
+    __nv_fp8_storage_t res = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    return (uint8_t)res;
+}
 
 // Quantize scalar value to E2M1 using pre-computed scale
 // E2M1: 1 sign, 2 exp, 1 mant
@@ -152,21 +158,14 @@ __global__ void reshape_and_cache_nvfp4_kernel(
         v_max = __shfl_sync(0xFFFFFFFF, v_max, group_in_warp * 16);
         
         // Compute scales for both M=4 and M=6
-        float k_scale_6 = fmaxf(k_max / 6.0f, 1e-10f);
-        float k_scale_4 = fmaxf(k_max / 4.0f, 1e-10f);
-        float v_scale_6 = fmaxf(v_max / 6.0f, 1e-10f);
-        float v_scale_4 = fmaxf(v_max / 4.0f, 1e-10f);
+        float k_scale_6 = fmaxf(k_max / 6.0f, 1e-3f);
+        float k_scale_4 = fmaxf(k_max / 4.0f, 1e-3f);
+        float v_scale_6 = fmaxf(v_max / 6.0f, 1e-3f);
+        float v_scale_4 = fmaxf(v_max / 4.0f, 1e-3f);
         
-        // Round to power of 2 (exponential scale)
-        float k_exp_6 = ceilf(log2f(k_scale_6));
-        float k_exp_4 = ceilf(log2f(k_scale_4));
-        float v_exp_6 = ceilf(log2f(v_scale_6));
-        float v_exp_4 = ceilf(log2f(v_scale_4));
-        
-        k_scale_6 = exp2f(k_exp_6);
-        k_scale_4 = exp2f(k_exp_4);
-        v_scale_6 = exp2f(v_exp_6);
-        v_scale_4 = exp2f(v_exp_4);
+        // NO LONGER rounding to power of 2! 
+        // We will store the full FP8 scale for much better precision.
+        // However, we still need to quantize and dequantize for error calculation.
         
         // Quantize with both scales and compute L1 error
         uint8_t k_q_6 = quantize_e2m1_scalar(k_val, k_scale_6);
@@ -207,16 +206,13 @@ __global__ void reshape_and_cache_nvfp4_kernel(
         uint8_t k_q = use_k_4 ? k_q_4 : k_q_6;
         uint8_t v_q = use_v_4 ? v_q_4 : v_q_6;
         
-        uint8_t k_scale_u8 = 127;
-        uint8_t v_scale_u8 = 127;
+        uint8_t k_scale_u8 = 0x38;
+        uint8_t v_scale_u8 = 0x38;
         
         if (tid_in_group == 0 && active) {
-            float k_exp = use_k_4 ? k_exp_4 : k_exp_6;
-            float v_exp = use_v_4 ? v_exp_4 : v_exp_6;
-            
-            // Adjust bias for uint8 storage: exp + 127
-            k_scale_u8 = (uint8_t)(fmaxf(0.0f, fminf(255.0f, k_exp + 127.0f)));
-            v_scale_u8 = (uint8_t)(fmaxf(0.0f, fminf(255.0f, v_exp + 127.0f)));
+            // Adjust bias for uint8 storage: Store as FP8 bit pattern
+            k_scale_u8 = float_to_fp8_e4m3(k_scale);
+            v_scale_u8 = float_to_fp8_e4m3(v_scale);
             
             // Write scales at the end of the packed head
             int scale_offset = head_size / 2 + g;
