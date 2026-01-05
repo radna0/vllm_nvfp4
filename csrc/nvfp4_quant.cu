@@ -90,20 +90,24 @@ __global__ void reshape_and_cache_nvfp4_kernel(
     uint8_t* out_v = value_cache + dest_offset;
 
     // ======================================================================
-    // CRITICAL: Use 32-element groups to match tl.dot_scaled requirements
-    // tl.dot_scaled applies ONE scale per 32 elements along K-dimension
-    // Using 32-element groups ensures quantization matches dequantization
+    // CRITICAL: Use 16-element groups for NVFP4 (hardware requirement)
+    // Hopper FP8 Tensor Cores expect a scale per 16 elements.
     // ======================================================================
-    const int GROUP_SIZE = 32;
+    const int GROUP_SIZE = 16;
     int num_groups = head_size / GROUP_SIZE;
     
-    for (int g = 0; g < num_groups; g++) {
+    // Each warp (32 threads) processes 2 groups of 16 elements per iteration.
+    for (int g_base = 0; g_base < num_groups; g_base += 2) {
         int tid = threadIdx.x;  // 0-31 in warp
+        int group_in_warp = tid / 16; // 0 or 1
+        int g = g_base + group_in_warp;
+        int tid_in_group = tid % 16; // 0-15
+        
         float k_val = 0.0f;
         float v_val = 0.0f;
         
-        int elem_idx = g * GROUP_SIZE + tid;
-        bool active = (tid < GROUP_SIZE);  // All 32 threads active
+        int elem_idx = g * GROUP_SIZE + tid_in_group;
+        bool active = (g < num_groups); // Handle cases where head_size might not be multi of 32
         
         if (active) {
             if constexpr (std::is_same_v<T, __half>) {
@@ -118,13 +122,13 @@ __global__ void reshape_and_cache_nvfp4_kernel(
             }
         }
         
-        // Find max abs in the group (all 32 threads participate)
+        // Find max abs in the group (16 threads participate)
         float k_max = active ? fabsf(k_val) : 0.0f;
         float v_max = active ? fabsf(v_val) : 0.0f;
         
-        // Full warp reduction for max (all 32 threads)
+        // Sub-warp reduction for max (16 threads)
         #pragma unroll
-        for (int offset = 16; offset > 0; offset /= 2) {
+        for (int offset = 8; offset > 0; offset /= 2) {
             k_max = fmaxf(k_max, __shfl_down_sync(0xFFFFFFFF, k_max, offset));
             v_max = fmaxf(v_max, __shfl_down_sync(0xFFFFFFFF, v_max, offset));
         }
@@ -142,9 +146,10 @@ __global__ void reshape_and_cache_nvfp4_kernel(
         // E2M1 values for M=4: 0, 0.33, 0.67, 1, 1.33, 2, 2.67, 4 (scaled)
         // ======================================================================
         
-        // Broadcast k_max, v_max to all threads
-        k_max = __shfl_sync(0xFFFFFFFF, k_max, 0);
-        v_max = __shfl_sync(0xFFFFFFFF, v_max, 0);
+        // Broadcast k_max, v_max to all 16 threads in the sub-group group
+        // group_in_warp * 16 is the root thread for each sub-group (0 or 16)
+        k_max = __shfl_sync(0xFFFFFFFF, k_max, group_in_warp * 16);
+        v_max = __shfl_sync(0xFFFFFFFF, v_max, group_in_warp * 16);
         
         // Compute scales for both M=4 and M=6
         float k_scale_6 = fmaxf(k_max / 6.0f, 1e-10f);
@@ -183,18 +188,18 @@ __global__ void reshape_and_cache_nvfp4_kernel(
         float v_err_6 = fabsf(v_val - dequant_e2m1(v_q_6, v_scale_6));
         float v_err_4 = fabsf(v_val - dequant_e2m1(v_q_4, v_scale_4));
         
-        // Warp-level L1 error reduction to decide which scale is better
+        // Sub-warp reduction to sum errors (16 threads)
         #pragma unroll
-        for (int offset = 16; offset > 0; offset /= 2) {
+        for (int offset = 8; offset > 0; offset /= 2) {
             k_err_6 += __shfl_down_sync(0xFFFFFFFF, k_err_6, offset);
             k_err_4 += __shfl_down_sync(0xFFFFFFFF, k_err_4, offset);
             v_err_6 += __shfl_down_sync(0xFFFFFFFF, v_err_6, offset);
             v_err_4 += __shfl_down_sync(0xFFFFFFFF, v_err_4, offset);
         }
         
-        // Thread 0 decides which scale to use based on L1 error
-        bool use_k_4 = __shfl_sync(0xFFFFFFFF, k_err_4 < k_err_6, 0);
-        bool use_v_4 = __shfl_sync(0xFFFFFFFF, v_err_4 < v_err_6, 0);
+        // Threads in sub-group decide which scale to use based on L1 error
+        bool use_k_4 = __shfl_sync(0xFFFFFFFF, k_err_4 < k_err_6, group_in_warp * 16);
+        bool use_v_4 = __shfl_sync(0xFFFFFFFF, v_err_4 < v_err_6, group_in_warp * 16);
         
         // Select the better quantization
         float k_scale = use_k_4 ? k_scale_4 : k_scale_6;
@@ -205,16 +210,13 @@ __global__ void reshape_and_cache_nvfp4_kernel(
         uint8_t k_scale_u8 = 127;
         uint8_t v_scale_u8 = 127;
         
-        if (tid == 0) {
+        if (tid_in_group == 0 && active) {
             float k_exp = use_k_4 ? k_exp_4 : k_exp_6;
             float v_exp = use_v_4 ? v_exp_4 : v_exp_6;
             
-            // Clamp exponent to valid uint8 range
-            k_exp = fmaxf(-127.0f, fminf(128.0f, k_exp));
-            v_exp = fmaxf(-127.0f, fminf(128.0f, v_exp));
-            
-            k_scale_u8 = (uint8_t)(k_exp + 127.0f);
-            v_scale_u8 = (uint8_t)(v_exp + 127.0f);
+            // Adjust bias for uint8 storage: exp + 127
+            k_scale_u8 = (uint8_t)(fmaxf(0.0f, fminf(255.0f, k_exp + 127.0f)));
+            v_scale_u8 = (uint8_t)(fmaxf(0.0f, fminf(255.0f, v_exp + 127.0f)));
             
             // Write scales at the end of the packed head
             int scale_offset = head_size / 2 + g;
@@ -223,20 +225,26 @@ __global__ void reshape_and_cache_nvfp4_kernel(
         }
         
         
-        // k_q and v_q are already computed in 4/6 selection above
+        // Pack pairs into bytes within the group
+        unsigned mask = (group_in_warp == 0) ? 0x0000FFFF : 0xFFFF0000;
+        uint8_t k_q_next = __shfl_down_sync(mask, k_q, 1);
+        uint8_t v_q_next = __shfl_down_sync(mask, v_q, 1);
         
-        // Pack pairs into bytes (using all 32 threads, every other stores)
-        uint8_t k_q_next = __shfl_down_sync(0xFFFFFFFF, k_q, 1);
-        uint8_t v_q_next = __shfl_down_sync(0xFFFFFFFF, v_q, 1);
-        
-        if (tid % 2 == 0) {
+        if (tid_in_group % 2 == 0 && active) {
             uint8_t k_packed = (k_q & 0x0F) | ((k_q_next & 0x0F) << 4);
             uint8_t v_packed = (v_q & 0x0F) | ((v_q_next & 0x0F) << 4);
             
-            // For 32-element groups: pack_off = g * 16 + (tid / 2)
-            int pack_off = g * 16 + (tid / 2);
+            // One byte per 2 elements: pack_off = g * 8 + (tid_in_group / 2)
+            int pack_off = g * 8 + (tid_in_group / 2);
             out_k[pack_off] = k_packed;
             out_v[pack_off] = v_packed;
+            
+            #ifdef DEBUG_CUDA
+            if (token_idx == 0 && head_idx == 0) {
+                printf("DEBUG CUDA: tok=%d h=%d g=%d tid=%d val=%.4f exp=%.1f u8=%d p=0x%02x\n",
+                       token_idx, head_idx, g, tid_in_group, k_val, use_k_4 ? k_exp_4 : k_exp_6, k_scale_u8, k_packed);
+            }
+            #endif
         }
         __syncwarp();
     }

@@ -233,20 +233,18 @@ def kernel_unified_attention_2d(
         # tl.dot_scaled computes: C = (A @ B) * 2^(A_scale-127) * 2^(B_scale-127)
         # So we need Q_normalized such that Q_normalized * 2^(Q_scale-127) = Q_original
         # ================================================================
-        Q_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 32  # 4 scales for 128-dim head
+        Q_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 16  # 8 scales for 128-dim head
+        # Reshape Q to [BLOCK_M, Q_NUM_SCALES, 16] to compute per-block max
+        Q_reshaped = tl.reshape(Q, (BLOCK_M, Q_NUM_SCALES, 16))
 
-        # Reshape Q to [BLOCK_M, Q_NUM_SCALES, 32] to compute per-block max
-        Q_reshaped = tl.reshape(Q, (BLOCK_M, Q_NUM_SCALES, 32))
-
-        # Compute max abs per 32-element block: shape [BLOCK_M, Q_NUM_SCALES]
+        # Compute max abs per 16-element block: shape [BLOCK_M, Q_NUM_SCALES]
         Q_abs_max = tl.max(tl.abs(Q_reshaped), axis=2)
 
-        # Compute scale: log2(max) clamped to valid FP8 range
-        # FP8 E4M3 max is 448, so scale = ceil(log2(max)) where max > 0
-        # For max <= 0, use neutral scale 127
-        # Bias by 127 for the exponent encoding
-        Q_log2_max = tl.where(Q_abs_max > 0, tl.math.log2(Q_abs_max), 0.0)
-        Q_scale_f = tl.math.ceil(Q_log2_max) + 127.0
+        # Compute scale: log2(max/6) clamped to valid FP8 range
+        # Normalizing to 6.0 instead of 1.0 provides higher SNR (matches NVFP4 range)
+        LOG2_6: tl.constexpr = 2.58496250072  # log2(6.0)
+        Q_log2_scaled = tl.where(Q_abs_max > 0, tl.math.log2(Q_abs_max) - LOG2_6, -20.0)
+        Q_scale_f = tl.math.ceil(Q_log2_scaled) + 127.0
         Q_scale = tl.maximum(tl.minimum(Q_scale_f, 255.0), 0.0).to(
             tl.uint8
         )  # shape [BLOCK_M, Q_NUM_SCALES]
@@ -257,7 +255,7 @@ def kernel_unified_attention_2d(
 
         # Broadcast inverse scale to full Q shape: [BLOCK_M, Q_NUM_SCALES] -> [BLOCK_M, HEAD_SIZE_PADDED]
         Q_inv_scale_full = tl.reshape(
-            tl.broadcast_to(Q_inv_scale[:, :, None], (BLOCK_M, Q_NUM_SCALES, 32)),
+            tl.broadcast_to(Q_inv_scale[:, :, None], (BLOCK_M, Q_NUM_SCALES, 16)),
             (BLOCK_M, HEAD_SIZE_PADDED),
         )
 
@@ -359,29 +357,16 @@ def kernel_unified_attention_2d(
             ).to(tl.uint8)
 
             K_nibble = tl.where((offs_d[:, None] & 1) == 0, K_u8 & 0xF, K_u8 >> 4)
+            K = nvfp4_to_fp8_e4m3(K_nibble)
 
             # ================================================================
-            # CRITICAL: Full dequant → uniform scale → FP8 requant pipeline
-            #
-            # Problem: tl.dot_scaled requires UNIFORM scales per K-block across
-            # all tokens, but NVFP4 has PER-TOKEN scales. Using per-token scales
-            # directly causes incorrect attention scores and repetitive output.
-            #
-            # Solution:
-            # 1. Convert NVFP4 nibbles to FP values
-            # 2. Load per-token scales and dequantize to BF16
-            # 3. Compute tile-uniform scale (max abs per K-block across ALL tokens)
-            # 4. Re-quantize to FP8 with uniform scale
-            # 5. Use uniform scale in tl.dot_scaled
+            # Load K scales (u8) - CUDA now uses 16-element groups
+            # So we have HEAD_SIZE_PADDED // 16 = 8 scales per head
+            # tl.dot_scaled requires rhs_scale shape [N, K // 16] = [TILE_SIZE, 8]
             # ================================================================
-
-            K_float = nvfp4_to_fp8_e4m3(K_nibble).to(tl.float32)
-
-            # Step 3: Load per-token scales (exponents)
-            K_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 32  # = 4 for head_size=128
+            K_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 16  # = 8 for head_size=128
             offs_ks = tl.arange(0, K_NUM_SCALES)
 
-            # K_scale layout in cache: [TILE_SIZE, K_NUM_SCALES] for per-token scales
             k_scale_base = (
                 physical_block_idx[:, None] * stride_k_cache_0
                 + kv_head_idx * stride_k_cache_2
@@ -392,14 +377,16 @@ def kernel_unified_attention_2d(
                 tile_mask[:, None], (TILE_SIZE, K_NUM_SCALES)
             )
 
+            # Load scales directly - CUDA stores 8 scales at positions: DATA_BYTES + [0, 1, ..., 7]
             K_scale_u8 = tl.load(
                 key_cache_ptr + k_scale_base + offs_ks[None, :] * stride_k_cache_3,
                 mask=k_scale_mask,
                 other=127,
-            ).to(
-                tl.uint8
-            )  # Shape: [TILE_SIZE, K_NUM_SCALES]
+            ).to(tl.uint8)
 
+            # K_scale_u8 shape: [TILE_SIZE, K_NUM_SCALES] = [32, 8]
+            # This matches tl.dot_scaled rhs_scale requirement exactly
+            K_scale_reduced = K_scale_u8
         else:
             K = K_load
 
@@ -432,11 +419,11 @@ def kernel_unified_attention_2d(
             V = nvfp4_to_fp8_e4m3(V_nibble)
 
             # ================================================================
-            # Load V scales (u8) - CUDA now uses 32-element groups
-            # So we have HEAD_SIZE_PADDED // 32 = 4 scales per head
-            # Stored at positions: DATA_BYTES + [0, 1, 2, 3]
+            # Load V scales (u8) - CUDA now uses 16-element groups
+            # So we have HEAD_SIZE_PADDED // 16 = 8 scales per head
+            # Stored at positions: DATA_BYTES + [0, 1, ..., 7]
             # ================================================================
-            V_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 32  # = 4 for head_size=128
+            V_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 16  # = 8 for head_size=128
             offs_vs = tl.arange(0, V_NUM_SCALES)
             v_scale_off = (
                 physical_block_idx[:, None] * stride_v_cache_0
@@ -486,53 +473,31 @@ def kernel_unified_attention_2d(
         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
 
         # PERFORMANCE OPTIMIZED MATMUL PATHS
-        # NVFP4 with Four Over Six (4/6) quantization:
-        # - K is fully dequantized to BF16 using per-token scales (quality preserved)
-        # - Q is in FP8 with per-block scales
-        # - Use regular tl.dot for BF16 matmul
         if USE_NVFP4 and USE_NVFP4_TC:
-            # ================================================================
-            # GOLD STANDARD NVFP4 TC APPROACH: Post-Scaling for S
-            #
-            # 1. Map NVFP4 nibbles directly to FP8 units (unscaled: 0, 0.5, 1, ...)
-            # 2. Perform tl.dot_scaled on units (scale_b = 1.0)
-            # 3. Multiply result by per-token scales
-            #
-            # Result: Bit-Exact precision with 4000 TFLOPS speed!
-            # ================================================================
-
-            # Map nibbles to FP8 E4M3 bits
-            K_units = nvfp4_to_fp8_e4m3(K_nibble).to(tl.float8e4nv)
-            K_units_blocks = tl.reshape(
-                K_units, (HEAD_SIZE_PADDED // 32, 32, TILE_SIZE)
+            # Manual dequantization instead of dot_scaled to avoid strict shape requirements
+            Q_scale_v = tl.math.exp2(Q_scale.to(tl.float32) - 127.0).to(tl.bfloat16)
+            Q_scale_full = tl.reshape(
+                tl.broadcast_to(Q_scale_v[:, :, None], (BLOCK_M, Q_NUM_SCALES, 16)),
+                (BLOCK_M, HEAD_SIZE_PADDED),
             )
-            Q_blocks = tl.reshape(Q[0, :], (HEAD_SIZE_PADDED // 32, 32))  # Q: [1, 128]
+            Q_deq = Q_fp8.to(tl.bfloat16) * Q_scale_full
 
-            # Load per-token exponents -> scales
-            K_scale_exp = tl.math.exp2(
-                K_scale_u8.to(tl.float32) - 127.0
-            )  # [TILE_SIZE, 4]
-
-            S_acc = tl.zeros((1, TILE_SIZE), dtype=tl.float32)
-            for s_idx in range(HEAD_SIZE_PADDED // 32):
-                K_b = K_units_blocks[s_idx, :, :]  # [32, TILE_SIZE]
-                Q_b = tl.reshape(Q_blocks[s_idx, :], (1, 32))
-
-                # dot_scaled with unit scale for K bits
-                dot_res = tl.dot_scaled(
-                    Q_b.to(tl.float8e4nv),
-                    K_b,
-                    scale_a=tl.math.exp2(Q_scale[0, s_idx].to(tl.float32) - 127.0),
-                    scale_b=1.0,
-                    out_dtype=tl.float32,
+            K_scale_v = tl.math.exp2(K_scale_reduced.to(tl.float32) - 127.0).to(
+                tl.bfloat16
+            )
+            # K is (d, t) = (64, 32). K_scale_v is (t, d//16) = (32, 4).
+            # Need K_scale_full to be (64, 32).
+            K_scale_full = tl.trans(
+                tl.reshape(
+                    tl.broadcast_to(
+                        K_scale_v[:, :, None], (TILE_SIZE, K_NUM_SCALES, 16)
+                    ),
+                    (TILE_SIZE, HEAD_SIZE_PADDED),
                 )
+            )
+            K_deq = K.to(tl.bfloat16) * K_scale_full
 
-                # Apply per-token K-scale
-                dot_res *= tl.reshape(K_scale_exp[:, s_idx], (1, TILE_SIZE))
-                S_acc += dot_res
-
-            S = S_acc
-
+            S += scale * tl.dot(Q_deq, K_deq).to(tl.float32)
         elif USE_NVFP4:
             S += scale * tl.dot(Q.to(tl.bfloat16), K.to(tl.bfloat16)).to(tl.float32)
         elif K.dtype.is_fp8():
@@ -575,72 +540,18 @@ def kernel_unified_attention_2d(
                 (context_len + query_pos - seq_offset[:, None]) < SLIDING_WINDOW, V, 0.0
             )
 
-        if USE_NVFP4 and USE_NVFP4_TC:
-            # ================================================================
-            # GOLD STANDARD NVFP4 TC APPROACH: Pre-Scaling P for acc = P @ V
-            #
-            # 1. Map NVFP4 nibbles to FP8 units
-            # 2. Rescale Probability P by per-token V-scales (move V-scale to P)
-            # 3. Perform dot_scaled on units
-            #
-            # Result: Bit-Exact precision with 4000 TFLOPS speed!
-            # ================================================================
-            V_units = V.to(tl.float8e4nv)
-            V_units_blocks = tl.reshape(
-                V_units, (TILE_SIZE, HEAD_SIZE_PADDED // 32, 32)
-            )
-            V_scale_exp = tl.math.exp2(
-                V_scale_u8.to(tl.float32) - 127.0
-            )  # [TILE_SIZE, 4]
-
-            acc_v0 = tl.zeros((1, 32), dtype=tl.float32)
-            acc_v1 = tl.zeros((1, 32), dtype=tl.float32)
-            acc_v2 = tl.zeros((1, 32), dtype=tl.float32)
-            acc_v3 = tl.zeros((1, 32), dtype=tl.float32)
-
-            for s_idx in range(HEAD_SIZE_PADDED // 32):
-                V_b = V_units_blocks[:, s_idx, :]  # [TILE_SIZE, 32]
-                Scale_V = tl.reshape(V_scale_exp[:, s_idx], (1, TILE_SIZE))
-
-                # Pre-scale P: move V's per-token scale into P
-                P_scaled = P * Scale_V  # [1, TILE_SIZE]
-
-                # Quantize P_scaled to FP8 for Tensor Core
-                P_max = tl.max(P_scaled)
-                P_s_f = tl.where(P_max > 0, tl.math.log2(P_max), 0.0)
-                P_s_f = tl.math.ceil(P_s_f) + 127.0
-                P_s_val = tl.math.exp2(P_s_f - 127.0)
-                P_fp8 = (P_scaled / P_s_val).to(tl.float8e4nv)
-
-                # dot_scaled(P_fp8, V_b, scale_a=P_s_val, scale_b=1.0)
-                res = tl.dot_scaled(
-                    P_fp8, V_b, scale_a=P_s_val, scale_b=1.0, out_dtype=tl.float32
-                )
-
-                if s_idx == 0:
-                    acc_v0 = res
-                elif s_idx == 1:
-                    acc_v1 = res
-                elif s_idx == 2:
-                    acc_v2 = res
-                elif s_idx == 3:
-                    acc_v3 = res
-
-            # Join [1, 32] blocks into [1, 128]
-            acc_full = tl.join(tl.join(acc_v0, acc_v1), tl.join(acc_v2, acc_v3))
-            acc += acc_full
-        elif USE_NVFP4:
-            # Fallback for NVFP4
+        if USE_NVFP4:
+            # Dequantize V with 32-element scale groups (4 scales per 128-dim head)
             V_scale_v = tl.math.exp2(V_scale_u8.to(tl.float32) - 127.0).to(tl.bfloat16)
+            # Broadcast each scale to 16 elements: [TILE_SIZE, 8] -> [TILE_SIZE, 8, 16] -> [TILE_SIZE, 128]
             V_scale_full = tl.reshape(
                 tl.broadcast_to(
-                    V_scale_v[:, :, None], (TILE_SIZE, HEAD_SIZE_PADDED // 32, 32)
+                    V_scale_v[:, :, None], (TILE_SIZE, HEAD_SIZE_PADDED // 16, 16)
                 ),
                 (TILE_SIZE, HEAD_SIZE_PADDED),
             )
-            acc += tl.dot(P.to(tl.bfloat16), (V.to(tl.bfloat16) * V_scale_full)).to(
-                tl.float32
-            )
+            V_deq = V.to(tl.bfloat16) * V_scale_full
+            acc += tl.dot(P.to(tl.bfloat16), V_deq).to(tl.float32)
         else:
             acc += tl.dot(P.to(V.dtype), V)
 
@@ -809,17 +720,19 @@ def kernel_unified_attention_3d(
         # PROPER Q QUANTIZATION FOR FP8 TENSOR CORES (3D kernel)
         # Same logic as 2D kernel for consistency
         # ================================================================
-        Q_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 32  # 4 scales for 128-dim head
+        Q_NUM_SCALES: tl.constexpr = (
+            HEAD_SIZE_PADDED // 16
+        )  # 16-element granularity for Hopper wgmma.scaled
+        # Reshape Q to [BLOCK_M, Q_NUM_SCALES, 16] to compute per-block max
+        Q_reshaped = tl.reshape(Q, (BLOCK_M, Q_NUM_SCALES, 16))
 
-        # Reshape Q to [BLOCK_M, Q_NUM_SCALES, 32] to compute per-block max
-        Q_reshaped = tl.reshape(Q, (BLOCK_M, Q_NUM_SCALES, 32))
-
-        # Compute max abs per 32-element block: shape [BLOCK_M, Q_NUM_SCALES]
+        # Compute max abs per 16-element block: shape [BLOCK_M, Q_NUM_SCALES]
         Q_abs_max = tl.max(tl.abs(Q_reshaped), axis=2)
 
-        # Compute scale: log2(max) clamped to valid FP8 range
-        Q_log2_max = tl.where(Q_abs_max > 0, tl.math.log2(Q_abs_max), 0.0)
-        Q_scale_f = tl.math.ceil(Q_log2_max) + 127.0
+        # Compute scale: log2(max/6) clamped to valid FP8 range
+        LOG2_6: tl.constexpr = 2.58496250072  # log2(6.0)
+        Q_log2_scaled = tl.where(Q_abs_max > 0, tl.math.log2(Q_abs_max) - LOG2_6, -20.0)
+        Q_scale_f = tl.math.ceil(Q_log2_scaled) + 127.0
         Q_scale = tl.maximum(tl.minimum(Q_scale_f, 255.0), 0.0).to(tl.uint8)
 
         # Compute inverse scale for normalization
@@ -827,7 +740,7 @@ def kernel_unified_attention_3d(
 
         # Broadcast inverse scale to full Q shape
         Q_inv_scale_full = tl.reshape(
-            tl.broadcast_to(Q_inv_scale[:, :, None], (BLOCK_M, Q_NUM_SCALES, 32)),
+            tl.broadcast_to(Q_inv_scale[:, :, None], (BLOCK_M, Q_NUM_SCALES, 16)),
             (BLOCK_M, HEAD_SIZE_PADDED),
         )
 
@@ -908,31 +821,35 @@ def kernel_unified_attention_3d(
             ).to(tl.uint8)
 
             K_nibble = tl.where((offs_d[:, None] & 1) == 0, K_u8 & 0xF, K_u8 >> 4)
-            K_float = nvfp4_to_fp8_e4m3(K_nibble).to(tl.float32)
+            K = nvfp4_to_fp8_e4m3(K_nibble)
 
+            # Load K scales (u8) - CUDA now uses 16-element groups
+            # So we have HEAD_SIZE_PADDED // 16 = 8 scales per head (for 128-dim head)
+            # tl.dot_scaled requires rhs_scale shape [N, K // 16] = [TILE_SIZE, 8]
             # ================================================================
-            # FP8 TENSOR CORE SOLUTION (3D) with 4/6 Quantization
-            # ================================================================
-            K_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 32
-            # Step 3: Load per-token scales
-            K_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 32  # = 4 for head_size=128
+            K_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 16
             offs_ks = tl.arange(0, K_NUM_SCALES)
+
             k_scale_base = (
-                physical_block_idx[None, :] * stride_k_cache_0
+                physical_block_idx[:, None] * stride_k_cache_0
                 + kv_head_idx * stride_k_cache_2
-                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+                + (seq_offset % BLOCK_SIZE)[:, None] * stride_k_cache_1
                 + DATA_BYTES * stride_k_cache_3
             )
             k_scale_mask = tl.broadcast_to(
-                tile_mask[None, :], (K_NUM_SCALES, TILE_SIZE)
+                tile_mask[:, None], (TILE_SIZE, K_NUM_SCALES)
             )
 
-            # Load scales - shape [K_NUM_SCALES, TILE_SIZE]
+            # Load scales directly - CUDA stores 8 scales at positions: DATA_BYTES + [0, 1, ..., 7]
             K_scale_u8 = tl.load(
-                key_cache_ptr + k_scale_base + offs_ks[:, None] * stride_k_cache_3,
+                key_cache_ptr + k_scale_base + offs_ks[None, :] * stride_k_cache_3,
                 mask=k_scale_mask,
                 other=127,
             ).to(tl.uint8)
+
+            # K_scale_u8 shape: [TILE_SIZE, K_NUM_SCALES] = [32, 8]
+            # This matches tl.dot_scaled rhs_scale requirement exactly
+            K_scale_reduced = K_scale_u8
 
         if not USE_NVFP4:
             V_load = tl.load(
@@ -962,12 +879,11 @@ def kernel_unified_attention_3d(
             V_nibble = tl.where((offs_d[None, :] & 1) == 0, V_u8 & 0xF, V_u8 >> 4)
             V = nvfp4_to_fp8_e4m3(V_nibble)
 
+            # Load V scales (u8) - CUDA now uses 16-element groups
+            # So we have HEAD_SIZE_PADDED // 16 = 8 scales per head
+            # Stored at positions: DATA_BYTES + [0, 1, ..., 7]
             # ================================================================
-            # Load V scales (u8) - CUDA now uses 32-element groups
-            # So we have HEAD_SIZE_PADDED // 32 = 4 scales per head
-            # Stored at positions: DATA_BYTES + [0, 1, 2, 3]
-            # ================================================================
-            V_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 32  # = 4 for head_size=128
+            V_NUM_SCALES: tl.constexpr = HEAD_SIZE_PADDED // 16  # = 8 for head_size=128
             offs_vs = tl.arange(0, V_NUM_SCALES)
             v_scale_off = (
                 physical_block_idx[:, None] * stride_v_cache_0
@@ -1018,45 +934,30 @@ def kernel_unified_attention_3d(
 
         # PERFORMANCE OPTIMIZED MATMUL PATHS (3D)
         if USE_NVFP4 and USE_NVFP4_TC:
-            # ================================================================
-            # GOLD STANDARD NVFP4 TC APPROACH (3D): Post-Scaling for S
-            #
-            # 1. Perform tl.dot_scaled on raw NVFP4 bits (unit scale)
-            # 2. Multiply result by per-token scales
-            #
-            # Result: Bit-Exact precision with 4000 TFLOPS speed!
-            # ================================================================
-            K_units = K_float.to(tl.float8e4nv)
-            K_units_blocks = tl.reshape(
-                K_units, (HEAD_SIZE_PADDED // 32, 32, TILE_SIZE)
+            # Manual dequantization instead of dot_scaled (consistent with 2D kernel)
+            Q_scale_v = tl.math.exp2(Q_scale.to(tl.float32) - 127.0).to(tl.bfloat16)
+            Q_scale_full = tl.reshape(
+                tl.broadcast_to(Q_scale_v[:, :, None], (BLOCK_M, Q_NUM_SCALES, 16)),
+                (BLOCK_M, HEAD_SIZE_PADDED),
             )
-            Q_blocks = tl.reshape(
-                Q, (BLOCK_M, HEAD_SIZE_PADDED // 32, 32)
-            )  # Q: [BLOCK_M, 128]
+            Q_deq = Q_fp8.to(tl.bfloat16) * Q_scale_full
 
-            K_scale_exp = tl.math.exp2(
-                K_scale_u8.to(tl.float32) - 127.0
-            )  # [4, TILE_SIZE]
-
-            for s_idx in range(HEAD_SIZE_PADDED // 32):
-                K_b = K_units_blocks[s_idx, :, :]  # [32, TILE_SIZE]
-                Q_b = Q_blocks[:, s_idx, :]  # [BLOCK_M, 32]
-
-                # dot_scaled with unit scale for K bits
-                dot_res = tl.dot_scaled(
-                    Q_b.to(tl.float8e4nv),
-                    K_b,
-                    scale_a=tl.math.exp2(
-                        Q_scale[:, s_idx][:, None].to(tl.float32) - 127.0
+            K_scale_v = tl.math.exp2(K_scale_reduced.to(tl.float32) - 127.0).to(
+                tl.bfloat16
+            )
+            # K is (d, t) = (64, 32). K_scale_v is (t, d//16) = (32, 4).
+            # Need K_scale_full to be (64, 32).
+            K_scale_full = tl.trans(
+                tl.reshape(
+                    tl.broadcast_to(
+                        K_scale_v[:, :, None], (TILE_SIZE, K_NUM_SCALES, 16)
                     ),
-                    scale_b=1.0,
-                    out_dtype=tl.float32,
+                    (TILE_SIZE, HEAD_SIZE_PADDED),
                 )
+            )
+            K_deq = K.to(tl.bfloat16) * K_scale_full
 
-                # Apply per-token K-scale
-                K_scale_block = tl.reshape(K_scale_exp[s_idx, :], (1, TILE_SIZE))
-                S += scale * dot_res * K_scale_block
-
+            S += scale * tl.dot(Q_deq, K_deq).to(tl.float32)
         elif USE_NVFP4:
             S += scale * tl.dot(Q.to(tl.bfloat16), K.to(tl.bfloat16)).to(tl.float32)
         elif K.dtype.is_fp8():
@@ -1099,69 +1000,18 @@ def kernel_unified_attention_3d(
                 (context_len + query_pos - seq_offset[:, None]) < SLIDING_WINDOW, V, 0.0
             )
 
-        if USE_NVFP4 and USE_NVFP4_TC:
-            # ================================================================
-            # GOLD STANDARD NVFP4 TC APPROACH (3D): Pre-Scaling P for acc = P @ V
-            #
-            # 1. Map NVFP4 nibbles to FP8 units
-            # 2. Rescale Probability P by per-token V-scales
-            # 3. Perform dot_scaled on units
-            # ================================================================
-            V_units = V.to(tl.float8e4nv)
-            V_blocks = tl.reshape(V_units, (TILE_SIZE, HEAD_SIZE_PADDED // 32, 32))
-            V_scale_exp = tl.math.exp2(
-                V_scale_u8.to(tl.float32) - 127.0
-            )  # [TILE_SIZE, 4]
-
-            acc_v0 = tl.zeros((BLOCK_M, 32), dtype=tl.float32)
-            acc_v1 = tl.zeros((BLOCK_M, 32), dtype=tl.float32)
-            acc_v2 = tl.zeros((BLOCK_M, 32), dtype=tl.float32)
-            acc_v3 = tl.zeros((BLOCK_M, 32), dtype=tl.float32)
-
-            for s_idx in range(HEAD_SIZE_PADDED // 32):
-                V_b = V_blocks[:, s_idx, :]  # [TILE_SIZE, 32]
-                Scale_V = tl.reshape(V_scale_exp[:, s_idx], (1, TILE_SIZE))
-
-                P_scaled = P * Scale_V
-
-                P_max = tl.max(P_scaled, axis=1)
-                P_s_f = tl.where(P_max > 0, tl.math.log2(P_max), 0.0)
-                P_s_f = tl.math.ceil(P_s_f) + 127.0
-                P_s_val = tl.math.exp2(P_s_f - 127.0)
-                P_fp8 = (P_scaled / P_s_val[:, None]).to(tl.float8e4nv)
-
-                res = tl.dot_scaled(
-                    P_fp8,
-                    V_b,
-                    scale_a=P_s_val[:, None],
-                    scale_b=1.0,
-                    out_dtype=tl.float32,
-                )
-
-                if s_idx == 0:
-                    acc_v0 = res
-                elif s_idx == 1:
-                    acc_v1 = res
-                elif s_idx == 2:
-                    acc_v2 = res
-                elif s_idx == 3:
-                    acc_v3 = res
-
-            acc_full = tl.join(tl.join(acc_v0, acc_v1), tl.join(acc_v2, acc_v3))
-            acc += acc_full
-
-        elif USE_NVFP4:
-            # Fallback for NVFP4 (slow)
+        if USE_NVFP4:
+            # Dequantize V with 16-element scale groups (8 scales per 128-dim head)
             V_scale_v = tl.math.exp2(V_scale_u8.to(tl.float32) - 127.0).to(tl.bfloat16)
+            # Broadcast each scale to 16 elements: [TILE_SIZE, 8] -> [TILE_SIZE, 8, 16] -> [TILE_SIZE, 128]
             V_scale_full = tl.reshape(
                 tl.broadcast_to(
-                    V_scale_v[:, :, None], (TILE_SIZE, HEAD_SIZE_PADDED // 32, 32)
+                    V_scale_v[:, :, None], (TILE_SIZE, HEAD_SIZE_PADDED // 16, 16)
                 ),
                 (TILE_SIZE, HEAD_SIZE_PADDED),
             )
-            acc += tl.dot(P.to(tl.bfloat16), (V.to(tl.bfloat16) * V_scale_full)).to(
-                tl.float32
-            )
+            V_deq = V.to(tl.bfloat16) * V_scale_full
+            acc += tl.dot(P.to(tl.bfloat16), V_deq).to(tl.float32)
         else:
             acc += tl.dot(P.to(V.dtype), V)
 
